@@ -9,20 +9,91 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+if (!process.env.GEMINI_API_KEY) {
+  console.warn('Warning: GEMINI_API_KEY is not set in environment variables.');
+}
 
-// Health Check Endpoint
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function generateScenesWithRetry(prompt) {
+  const modelsToTry = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+  let lastError;
+
+  for (const modelName of modelsToTry) {
+    const model = genAI.getGenerativeModel({ model: modelName });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const result = await model.generateContent(prompt);
+        const text = result?.response?.text?.();
+        if (!text) throw new Error('Empty response from Gemini model');
+        return text;
+      } catch (err) {
+        lastError = err;
+        const msg = String(err?.message || '');
+        const isTransient =
+          msg.includes('503') ||
+          msg.includes('429') ||
+          msg.toLowerCase().includes('overloaded') ||
+          msg.toLowerCase().includes('unavailable');
+        if (!isTransient || attempt === 3) break;
+        await sleep(800 * attempt);
+      }
+    }
+  }
+  throw lastError;
+}
+
+function parseScenesJson(rawText, fallbackScript) {
+  let cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  const startIdx = cleaned.indexOf('[');
+  const endIdx = cleaned.lastIndexOf(']');
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    cleaned = cleaned.slice(startIdx, endIdx + 1);
+  }
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed
+        .map((item, i) => ({
+          englishCaption: String(item.englishCaption || '').trim() || `Part ${i + 1} overview.`,
+          visualTitle: String(item.visualTitle || 'Cloud DevOps Concept').trim()
+        }))
+        .filter((s) => s.englishCaption.length > 0);
+    }
+  } catch (_) {
+    // Fallback below if model returned non-JSON text
+  }
+
+  const chunks = fallbackScript
+    .split(/[.!?\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return (chunks.length ? chunks : [fallbackScript]).map((text, idx) => ({
+    englishCaption: text,
+    visualTitle: `Module Segment ${idx + 1}`
+  }));
+}
+
 app.get('/', (req, res) => {
-  res.json({ status: 'Novara SkillTech Video Backend Running', version: '2.0.0' });
+  res.json({ status: 'Novara SkillTech Video Backend Running', version: '2.1.0' });
 });
 
-// 1. Translate Tamil / Tanglish / English script into clean English Captions + Dynamic Scene Titles
 app.post('/api/prepare-scenes', async (req, res) => {
   try {
-    const { script, theme } = req.body;
-    if (!script) return res.status(400).json({ success: false, error: 'Script is required' });
+    const { script, theme } = req.body || {};
+    if (!script || !String(script).trim()) {
+      return res.status(400).json({ success: false, error: 'Script is required' });
+    }
 
-    const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash-lite' });
     const prompt = `
 You are an educational video producer for Novara SkillTech (Cloud DevOps & Tech training).
 Convert the following Tamil, Tanglish, or English voiceover script into sequential video scenes.
@@ -44,34 +115,62 @@ Input Script:
 ${script}
 `;
 
-    const result = await model.generateContent(prompt);
-    let rawText = result.response.text().trim();
-    rawText = rawText.replace(/^```json/i, '').replace(/```$/i, '').trim();
-
-    const scenes = JSON.parse(rawText);
-    res.json({ success: true, scenes });
+    const rawText = await generateScenesWithRetry(prompt);
+    const scenes = parseScenesJson(rawText, String(script));
+    return res.json({ success: true, scenes });
   } catch (error) {
     console.error('Scene Error:', error);
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'Failed to prepare scenes'
+    });
   }
 });
 
-// 2. Native Clear Tamil Voiceover Generator (Fallback if ElevenLabs MP3 is not uploaded)
 app.post('/api/generate-tts', async (req, res) => {
   try {
-    const { text, voice } = req.body;
-    if (!text) return res.status(400).json({ error: 'Text is required' });
+    const { text, voice } = req.body || {};
+    if (!text || !String(text).trim()) {
+      return res.status(400).json({ error: 'Text is required' });
+    }
 
     const tts = new MsEdgeTTS();
-    await tts.setMetadata(voice || 'ta-IN-ValluvarNeural', OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    const { audioStream } = tts.toStream(text);
+    await tts.setMetadata(
+      voice || 'ta-IN-ValluvarNeural',
+      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
+    );
+    const { audioStream } = tts.toStream(String(text));
 
     res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-cache');
+
+    audioStream.on('error', (streamErr) => {
+      console.error('TTS Stream Error:', streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'TTS audio stream failed' });
+      } else {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      if (audioStream && typeof audioStream.destroy === 'function') {
+        audioStream.destroy();
+      }
+    });
+
     audioStream.pipe(res);
   } catch (error) {
     console.error('TTS Error:', error);
-    res.status(500).json({ error: 'Failed to generate Tamil TTS audio' });
+    if (!res.headersSent) {
+      return res.status(500).json({ error: 'Failed to generate Tamil TTS audio' });
+    }
   }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`Novara Backend Server running on port ${PORT}`);
 });
 
 const PORT = process.env.PORT || 3000;
