@@ -22,7 +22,7 @@ app.post('/api/prepare-scenes', async (req, res) => {
     const { script, theme } = req.body;
     if (!script) return res.status(400).json({ success: false, error: 'Script is required' });
 
-    const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
+    const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash-lite' });
     const prompt = `
 You are an educational video producer for Novara SkillTech (Cloud DevOps & Tech training).
 Convert the following Tamil, Tanglish, or English voiceover script into sequential video scenes.
